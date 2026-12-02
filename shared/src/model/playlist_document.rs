@@ -19,6 +19,16 @@ fn default_as_live() -> Arc<str> { "live".intern() }
 
 fn default_as_movie() -> Arc<str> { "movie".intern() }
 
+/// Año (4 dígitos) de una fecha de estreno («2024-01-01» → «2024»); vacío
+/// si la fecha no trae un año utilizable.
+fn xtream_year_of_release(release_date: &str) -> Arc<str> {
+    let t = release_date.trim();
+    if t.len() >= 4 && t.as_bytes()[..4].iter().all(|b| b.is_ascii_digit()) {
+        return t[..4].intern();
+    }
+    "".intern()
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct XtreamLiveDoc {
     pub num: u32,
@@ -74,6 +84,19 @@ pub struct XtreamVideoDoc {
     pub custom_sid: Option<Arc<str>>,
     #[serde(with = "arc_str_serde")]
     pub direct_source: Arc<str>,
+    // FECHA DE AÑADIDO Y ESTRENO en get_vod_streams (petición Repromax,
+    // 01/12/2026): los paneles Xtream estándar emiten `last_modified` y los
+    // clientes (GoPlayer entre ellos) ordenan «Añadido Recientemente» por él;
+    // el motor lo lleva en `added` (fecha del fichero de la biblioteca).
+    // `release_date`/`year` salen de los METADATOS resueltos (TMDB/NFO) para
+    // que los órdenes por estreno no dependan del nombre del fichero.
+    // Serde default mantiene legibles los documentos persistidos antiguos.
+    #[serde(default, with = "arc_str_serde")]
+    pub last_modified: Arc<str>,
+    #[serde(default, with = "arc_str_serde")]
+    pub release_date: Arc<str>,
+    #[serde(default, with = "arc_str_serde")]
+    pub year: Arc<str>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -300,6 +323,11 @@ impl XtreamPlaylistItem {
     fn video_to_document(&self, options: &XtreamMappingOptions, video: &VideoStreamProperties) -> XtreamDocument {
         let stream_icon = self.get_stream_icon(options);
         let empty_str = "".intern();
+        let release_date = video
+            .details
+            .as_ref()
+            .and_then(|d| d.release_date.clone())
+            .unwrap_or_else(|| Arc::clone(&empty_str));
         XtreamDocument::Video(XtreamVideoDoc {
             num: self.channel_no,
             name: self.title.clone(),
@@ -311,6 +339,12 @@ impl XtreamPlaylistItem {
             tmdb: video.tmdb.map_or_else(|| Arc::clone(&empty_str), |v| v.intern()),
             trailer: video.trailer.clone().unwrap_or_else(|| Arc::clone(&empty_str)),
             added: video.added.clone(),
+            // FECHA DE AÑADIDO Y ESTRENO (petición Repromax 01/12/2026):
+            // `last_modified` espejo de `added` (fecha del fichero de la
+            // biblioteca); `release_date`/`year` de los metadatos.
+            last_modified: video.added.clone(),
+            year: xtream_year_of_release(&release_date),
+            release_date,
             is_adult: video.is_adult,
             category_id: self.category_id.intern(),
             category_ids: vec![self.category_id],
@@ -381,6 +415,9 @@ impl XtreamPlaylistItem {
                 tmdb: Arc::clone(&empty_str),
                 trailer: Arc::clone(&empty_str),
                 added: Arc::clone(&empty_str),
+                last_modified: Arc::clone(&empty_str),
+                year: Arc::clone(&empty_str),
+                release_date: Arc::clone(&empty_str),
                 is_adult: 0,
                 category_id: self.category_id.intern(),
                 category_ids: vec![self.category_id],

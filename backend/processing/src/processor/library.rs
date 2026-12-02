@@ -77,8 +77,16 @@ pub async fn download_library_playlist(
         resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir).join("library");
     let mut metadata_iter = match MetadataAsyncIter::try_new(&storage_path).await {
         Ok(iter) => iter,
-        Err(err) => return failure(format!("Failed to open Library catalog: {err}")),
+        Err(err) => return failure(format!("Failed to read Library catalog: {err}")),
     };
+    // RM-DEDUP-POR-RUTA (02/12/2026, incidente doble-conteo en producción): el
+    // almacén de metadatos puede contener VARIAS generaciones del mismo fichero
+    // (re-resoluciones TMDB durante un escaneo largo dejan entradas transitorias
+    // hasta que la reconciliación las poda). Emitir cada ruta UNA sola vez hace
+    // al playlist de biblioteca determinista e inmune a ese estado: el input
+    // nunca vuelve a duplicar películas aunque el almacen las arrastra.
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut skipped_duplicate_entries: usize = 0;
     let mut group_movies = PlaylistGroup {
         id: 0,
         title: library_config.playlist.movie_category.clone(),
@@ -97,6 +105,10 @@ pub async fn download_library_playlist(
             Ok(None) => break,
             Err(err) => return failure(format!("Failed to read Library catalog: {err}")),
         };
+        if !seen_paths.insert(entry.file_path.clone()) {
+            skipped_duplicate_entries += 1;
+            continue;
+        }
         match entry.metadata {
             MediaMetadata::Movie(_) => {
                 to_playlist_item(
@@ -125,6 +137,9 @@ pub async fn download_library_playlist(
     }
     if !group_series.channels.is_empty() {
         groups.push(group_series);
+    }
+    if skipped_duplicate_entries > 0 {
+        log::warn!("Library input: skipped {skipped_duplicate_entries} duplicate metadata entries (same file_path)");
     }
 
     (groups, vec![])
