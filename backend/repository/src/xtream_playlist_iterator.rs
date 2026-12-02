@@ -6,10 +6,12 @@ use futures::{Stream, StreamExt};
 use log::error;
 use shared::{
     error::TuliproxError,
-    model::{PlaylistItemType, TargetType, XtreamCluster, XtreamPlaylistItem},
+    model::{PlaylistItemType, StreamProperties, TargetType, XtreamCluster, XtreamPlaylistItem},
+    utils::{deunicode_string, quality_rank, quality_tokens, token_quality},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    path::Path,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -91,6 +93,80 @@ impl XtreamItemFilter {
     }
 }
 
+/// Dedup key of one VOD title: ascii-folded, lowercased, quality tokens removed,
+/// so «Miedo (2026) [4K]» and «miedo 2026 FHD» share one key and the player never
+/// lists the same movie twice.
+fn vod_title_dedup_key(name: &str) -> String {
+    let mut key = String::with_capacity(name.len());
+    for token in quality_tokens(&deunicode_string(name)) {
+        if token_quality(token).is_some() {
+            continue;
+        }
+        if !key.is_empty() {
+            key.push(' ');
+        }
+        for ch in token.chars() {
+            key.extend(ch.to_lowercase());
+        }
+    }
+    key
+}
+
+/// Virtual ids of the winning entry per VOD title: the most recently added one
+/// (ties: better quality, then the lowest id for stability). Titles without a
+/// usable key are never deduplicated.
+fn vod_title_winners(
+    xtream_path: &Path,
+    index_path: &Path,
+    item_filter: &XtreamItemFilter,
+) -> Result<HashSet<u32>, TuliproxError> {
+    let mut reader = open_playlist_reader::<u32, XtreamPlaylistItem, u32>(
+        xtream_path,
+        index_path,
+        Some("Sorted index error, falling back to unsorted"),
+    )?;
+    // normalized title -> (last_modified, quality rank, virtual id)
+    let mut best: HashMap<String, (u64, u8, u32)> = HashMap::new();
+    for entry in &mut reader {
+        let item = match entry {
+            Ok((_, item)) => item,
+            Err(err) => {
+                error!("Skipping unreadable Xtream playlist entry: {err}");
+                continue;
+            }
+        };
+        if !item_filter.matches(&item) {
+            continue;
+        }
+        let raw = if item.name.is_empty() { item.title.as_ref() } else { item.name.as_ref() };
+        let key = vod_title_dedup_key(raw);
+        if key.is_empty() {
+            continue;
+        }
+        let added = item
+            .additional_properties
+            .as_ref()
+            .and_then(StreamProperties::get_last_modified)
+            .unwrap_or(0);
+        let rank = quality_rank(raw);
+        let id = item.virtual_id.get();
+        match best.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((added, rank, id));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let (best_added, best_rank, best_id) = *entry.get();
+                if added > best_added
+                    || (added == best_added && (rank > best_rank || (rank == best_rank && id < best_id)))
+                {
+                    entry.insert((added, rank, id));
+                }
+            }
+        }
+    }
+    Ok(best.into_values().map(|(_, _, id)| id).collect())
+}
+
 impl XtreamPlaylistIterator {
     fn empty() -> Self {
         // Ghost Channel pattern
@@ -133,6 +209,69 @@ impl XtreamPlaylistIterator {
             let join_error_tx = tx.clone();
             let handle = task::spawn_blocking(move || {
                 let _guard = bg_lock;
+                // RM-RAIL-TITULOS (02/12/2026): el player construye «Añadido Recientemente»
+                // con la lista completa de get_vod_streams; la misma película (copias
+                // 4K/FHD/HD o fichas repetidas por bibliotecas solapadas, p. ej. Estrenos
+                // dentro de Películas) aparecía varias veces y parecía otra película.
+                // En VOD cada título normalizado se emite una sola vez; Live y Series sin cambios.
+                let dedupe_titles = cluster == XtreamCluster::Video;
+
+                if dedupe_titles {
+                    let winners =
+                        match vod_title_winners(&xtream_path, &index_path, &item_filter) {
+                            Ok(winners) => winners,
+                            Err(err) => {
+                                error!(
+                                    "Failed to collect VOD title winners for {}: {err}",
+                                    xtream_path.display()
+                                );
+                                let _ = tx.blocking_send(Err(err));
+                                return;
+                            }
+                        };
+                    let reader = match open_playlist_reader::<u32, XtreamPlaylistItem, u32>(
+                        &xtream_path,
+                        &index_path,
+                        Some("Sorted index error, falling back to unsorted"),
+                    ) {
+                        Ok(reader) => reader,
+                        Err(err) => {
+                            error!(
+                                "Failed to open Xtream playlist DB {} (cluster {cluster}): {err}",
+                                xtream_path.display()
+                            );
+                            let _ = tx.blocking_send(Err(err));
+                            return;
+                        }
+                    };
+
+                    let mut pending: Option<XtreamPlaylistItem> = None;
+                    for entry in reader {
+                        let item = match entry {
+                            Ok((_, item)) => item,
+                            Err(err) => {
+                                error!("Skipping unreadable Xtream playlist entry: {err}");
+                                continue;
+                            }
+                        };
+
+                        if !item_filter.matches(&item) || !winners.contains(&item.virtual_id.get()) {
+                            continue;
+                        }
+
+                        if let Some(prev) = pending.replace(item) {
+                            if tx.blocking_send(Ok((prev, true))).is_err() {
+                                return;
+                            }
+                        }
+                    }
+
+                    if let Some(last) = pending {
+                        let _ = tx.blocking_send(Ok((last, false)));
+                    }
+                    return;
+                }
+
                 let reader = match open_playlist_reader::<u32, XtreamPlaylistItem, u32>(
                     &xtream_path,
                     &index_path,
@@ -303,7 +442,7 @@ impl Stream for XtreamPlaylistJsonIterator {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_cluster_allowed_for_user, XtreamItemFilter, XtreamPlaylistIterator};
+    use super::{is_cluster_allowed_for_user, vod_title_dedup_key, XtreamItemFilter, XtreamPlaylistIterator};
     use crate::{
         bplustree::BPlusTree,
         test_config::{app_config_in, target_with_output, xtream_playlist_item},
@@ -311,7 +450,10 @@ mod tests {
     };
     use futures::{poll, StreamExt};
     use shared::{
-        model::{ClusterFlags, PlaylistItemType, VirtualId, XtreamCluster, XtreamPlaylistItem},
+        model::{
+            ClusterFlags, PlaylistItemType, StreamProperties, VideoStreamProperties, VirtualId, XtreamCluster,
+            XtreamPlaylistItem,
+        },
         utils::Internable,
     };
     use std::time::Duration;
@@ -448,5 +590,68 @@ mod tests {
             .expect("queued writer must complete once iterator and producer are gone");
         drop(guard);
         assert!(app_config.file_locks.try_write_lock(&xtream_path).await.is_ok(), "no read guard may be left behind");
+    }
+
+    #[test]
+    fn vod_title_key_collapses_quality_variants_and_folds_ascii() {
+        assert_eq!(vod_title_dedup_key("Miedo (2026) [4K]"), vod_title_dedup_key("miedo 2026 FHD"));
+        assert_eq!(vod_title_dedup_key("Miedo 2026 1080p"), vod_title_dedup_key("Miedo (2026)"));
+        assert_ne!(vod_title_dedup_key("Coco 2024"), vod_title_dedup_key("Coco 2017"));
+        assert_eq!(vod_title_dedup_key("4K"), "");
+    }
+
+    fn vod_playlist_item(id: u32, name: &str, group: &str, added: u64) -> XtreamPlaylistItem {
+        let mut item = xtream_playlist_item(id);
+        item.name = name.intern();
+        item.title = name.intern();
+        item.group = group.intern();
+        item.xtream_cluster = XtreamCluster::Video;
+        item.item_type = PlaylistItemType::Video;
+        item.url = format!("http://example.test/movie/{id}.mkv").intern();
+        item.additional_properties = Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+            added: added.to_string().intern(),
+            ..VideoStreamProperties::default()
+        })));
+        item
+    }
+
+    /// RM-RAIL-TITULOS: the same movie through two libraries (Estrenos/Películas) or
+    /// quality copies must reach the player once. The winner is the most recently added.
+    #[tokio::test]
+    async fn vod_iterator_emits_each_title_once_keeping_the_most_recent() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let app_config = app_config_in(temp.path());
+        let target = target_with_output(
+            "rail-target",
+            TargetOutput::Xtream(XtreamTargetOutput { flags: XtreamTargetFlagsSet::new(), trakt: None, filter: None }),
+        );
+        let storage_path = xtream_get_storage_path(&app_config.config.load(), &target.name).expect("storage path");
+        let xtream_path = xtream_get_file_path(&storage_path, XtreamCluster::Video);
+        std::fs::create_dir_all(xtream_path.parent().expect("parent dir")).expect("storage dir should be created");
+        let mut tree = BPlusTree::new();
+        // 1: 4K copy via Estrenos, added earlier; 2: FHD copy via Películas, newest;
+        // 3: unrelated movie; 4: same title as 3 with older added date.
+        tree.insert(1, vod_playlist_item(1, "Miedo (2026) [4K]", "Estrenos", 100));
+        tree.insert(2, vod_playlist_item(2, "Miedo FHD", "Películas", 200));
+        tree.insert(3, vod_playlist_item(3, "Otra", "Películas", 50));
+        tree.insert(4, vod_playlist_item(4, "Otra HD", "Estrenos", 40));
+        tree.store(&xtream_path).expect("xtream playlist should persist");
+
+        let mut iterator = XtreamPlaylistIterator::new(
+            XtreamCluster::Video,
+            &app_config,
+            &target,
+            None,
+            &ProxyUserCredentials::default(),
+        )
+        .await
+        .expect("iterator should open");
+
+        let mut names = Vec::new();
+        while let Some(entry) = iterator.next().await {
+            let (item, _) = entry.expect("stream item");
+            names.push(item.name.to_string());
+        }
+        assert_eq!(names, vec!["Miedo FHD", "Otra"]);
     }
 }
